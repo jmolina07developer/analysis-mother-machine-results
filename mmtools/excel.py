@@ -9,9 +9,11 @@ One file per area:  <area>-<date>_longitud_madres.xlsx
       lower: only in the first image where a division of the mother is seen, the length of the daughter
     column A: channel number
 Cell colours / comments used here:
-    red NaN   the mother is past the channel exit (no length)
-    comment   the top cell changed without a division: the mother was lost by the tracker
+    red NaN   the mother is past the channel exit (no length); a red cell with a number typed by hand is a length
+    comment   in the mother row, saying the top cell changed without a division ('... sin división ...', or 'lost' /
+              'perdida' written by hand): the mother is lost from that image on. Other comments are just notes.
     empty     no cell in the channel
+Lengths typed by hand are used as they are, also as text with a decimal comma ('23,5').
 """
 import re
 from pathlib import Path
@@ -53,55 +55,134 @@ def clock_to_min(s):
     return parts[0] * 60 + parts[1] + parts[2] / 60
 
 
+def _time_value(v):
+    """one image time -> (minutes, is_clock); None if it cannot be read"""
+    import datetime as dt
+    if isinstance(v, dt.datetime):
+        return v.hour * 60 + v.minute + v.second / 60, True
+    if isinstance(v, dt.time):
+        return v.hour * 60 + v.minute + v.second / 60, True
+    if isinstance(v, dt.timedelta):
+        return v.total_seconds() / 60, True
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1:
+        return v * 1440, True                                            # Excel time as a fraction of the day
+    s = str(v).strip()
+    if re.fullmatch(r'\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?', s):
+        return clock_to_min(s), True
+    m = re.fullmatch(r'([\d.,]+)\s*min', s)
+    if m:
+        return float(m.group(1).replace(',', '.')), False
+    return None
+
+
 def _times(header):
     """
-    Time of each image from row 1. Returns (minutes, is_clock).
-    Clock times (HH:MM:SS) are minutes since midnight (a run past midnight keeps increasing);
+    Time of each image. Returns (minutes, is_clock).
+    Clock times (HH:MM:SS text, or Excel times) are minutes since midnight (a run past midnight keeps increasing);
     '12.3 min' (written when the pipeline had no clock) are minutes since the first image.
     """
-    vals = [str(v).strip() for v in header]
-    if all(':' in v for v in vals):
-        t = np.array([clock_to_min(v) for v in vals])
+    vals = [_time_value(v) for v in header]
+    bad = [h for h, v in zip(header, vals) if v is None]
+    if bad:
+        raise ValueError(f'cannot read the image times (row "hora"): {bad[:3]}; they must be HH:MM:SS')
+    kinds = {k for _, k in vals}
+    if len(kinds) > 1:
+        raise ValueError('the image times mix clock times and minutes')
+    t = np.array([x for x, _ in vals], float)
+    if kinds == {True}:
         t = t + 1440 * np.r_[0, np.cumsum(np.diff(t) < -720)]           # past midnight
-        return t, True
-    if all(v.endswith('min') for v in vals):
-        return np.array([float(v.replace('min', '')) for v in vals]), False
-    raise ValueError(f'cannot read the image times in row 1: {vals[:3]} ...')
+    return t, kinds == {True}
 
 
 def _num(v):
-    if v is None or isinstance(v, str):
+    """a number; text such as '23,5' or '23.5' (typed by hand) is read as a number; anything else ('NaN', '?') is NaN"""
+    if v is None:
         return np.nan
+    if isinstance(v, str):
+        try:
+            return float(v.strip().replace(',', '.'))
+        except ValueError:
+            return np.nan
     return float(v)
 
 
+LOST_WORDS = ('sin división', 'sin division', 'without a division', 'lost', 'perdid')
+
+
+def _marks_lost(comment):
+    """a comment in the mother row marks the mother as lost if it says so (the pipeline writes
+    'La célula de arriba cambia sin división ...'; by hand, write e.g. 'lost' or 'perdida'). Other comments are notes."""
+    return comment is not None and any(w in comment.text.lower() for w in LOST_WORDS)
+
+
 # ------------------------------------------------------------------ one Excel file
+TIME_LABELS = ('hora', 'time', 'hour', 'clock')
+IMAGE_LABELS = ('foto', 'image', 'frame', 'slice')
+
+
+def _label(v):
+    return str(v).strip().lower() if isinstance(v, str) else None
+
+
+def _channel(v):
+    """channel number in column A (1, 1.0 or '1'), or None if the row is not a channel"""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return int(v) if float(v).is_integer() else None
+    s = str(v).strip()
+    return int(s) if s.isdigit() else None
+
+
 def read_mother_excel(path):
     """
     One row per channel and image:
         channel, image, clock (min), L (px), L_daughter (px, 0 if no division seen),
         divides, lost_here (top cell changed without a division), empty, past_exit
+
+    The rows are found by their label in column A, so an extra row (a title, a note, an empty row) does not
+    break the reading: the row 'hora' has the times, the row 'foto' the image numbers, a row with a channel number
+    is a mother and the row right below it (empty column A) its daughters. Other rows are ignored.
     """
-    ws = openpyxl.load_workbook(path).worksheets[0]
+    wb = openpyxl.load_workbook(path)
+    ws = next((w for w in wb.worksheets
+               if any(_label(r[0]) in IMAGE_LABELS for r in w.iter_rows(max_col=1, max_row=30, values_only=True))),
+              wb.worksheets[0])
     rows = list(ws.iter_rows())
-    t, is_clock = _times([c.value for c in rows[0][1:]])
-    images = [c.value for c in rows[1][1:]]
-    out = []
-    for i in range(2, len(rows), 2):
-        mom = rows[i][1:]
-        dau = rows[i + 1][1:] if i + 1 < len(rows) else [None] * len(mom)
-        ch = rows[i][0].value
+    labels = [_label(r[0].value) if r else None for r in rows]
+    i_time = next((i for i, l in enumerate(labels) if l in TIME_LABELS), 0)
+    i_img = next((i for i, l in enumerate(labels) if l in IMAGE_LABELS), 1)
+    head = rows[i_time]
+    cols = [j for j in range(1, len(head)) if head[j].value is not None and str(head[j].value).strip() != '']
+    if not cols:
+        raise ValueError(f'{Path(path).name}: no image times found (row "hora")')
+    try:
+        t, is_clock = _times([head[j].value for j in cols])
+    except ValueError as e:
+        raise ValueError(f'{Path(path).name}: {e}') from None
+    img_row = rows[i_img]
+    images = [img_row[j].value if j < len(img_row) and img_row[j].value is not None else k + 1 for k, j in enumerate(cols)]
+    cell = lambda r, j: r[j] if j < len(r) else None
+    out, start = [], max(i_time, i_img) + 1
+    for i in range(start, len(rows)):
+        ch = _channel(rows[i][0].value) if rows[i] else None
         if ch is None:
-            continue
-        for j, cm in enumerate(mom[:len(t)]):
-            cd = dau[j] if j < len(dau) else None
-            vd = getattr(cd, 'value', None)
+            continue                                                     # daughter rows, empty rows, notes
+        nxt = rows[i + 1] if i + 1 < len(rows) else None
+        dau = nxt if nxt is not None and _channel(nxt[0].value) is None and _label(nxt[0].value) is None else None
+        for k, j in enumerate(cols):
+            cm, cd = cell(rows[i], j), (cell(dau, j) if dau is not None else None)
+            vm, vd = getattr(cm, 'value', None), getattr(cd, 'value', None)
+            L = _num(vm)
+            red = bool(cm is not None and cm.fill is not None and cm.fill.fill_type and cm.fill.fgColor.rgb == RED)
             out.append(dict(
-                channel=int(ch), image=images[j], clock=t[j],
-                L=_num(cm.value), L_daughter=0.0 if vd is None else _num(vd),
-                comment=cm.comment is not None or getattr(cd, 'comment', None) is not None,
-                empty=cm.value is None,
-                past_exit=bool(cm.fill is not None and cm.fill.fill_type and cm.fill.fgColor.rgb == RED)))
+                channel=ch, image=images[k], clock=t[k],
+                L=L, L_daughter=0.0 if vd is None or (isinstance(vd, str) and not vd.strip()) else _num(vd),
+                comment=_marks_lost(getattr(cm, 'comment', None)),
+                empty=vm is None or (isinstance(vm, str) and not vm.strip()),
+                past_exit=red and not np.isfinite(L)))                    # a red cell with a length typed by hand is a measurement
+    if not out:
+        raise ValueError(f'{Path(path).name}: no channels found (column A must have the channel numbers)')
     d = pd.DataFrame(out)
     d['divides'] = d.L_daughter.fillna(1.0) != 0                         # a daughter length (or a NaN daughter) = a division
     d['lost_here'] = d.comment & ~d.divides
@@ -146,7 +227,13 @@ def load_experiments(experiments, base=None):
         folder = Path(base or '.') / e.folder
         files = list_excels(folder)
         if folder not in cache:                                          # read each folder once
-            cache[folder] = {a: read_mother_excel(p) for a, p in files.items()}
+            cache[folder] = {}
+            for a, p in files.items():
+                try:
+                    cache[folder][a] = read_mother_excel(p)
+                except Exception as err:                             # say which file
+                    msg = str(err)
+                    raise ValueError(msg if p.name in msg else f'{p.name}: {msg}') from None
         sheets = cache[folder]
         want = parse_areas(e.areas)
         areas = sorted(sheets) if want is None else sorted(want)

@@ -121,15 +121,20 @@ def zip_folder(folder):
 
 @st.cache_data(show_spinner=False)
 def folder_info(folder, stamp):
-    """areas, date and image times of a folder of Excel files"""
-    import openpyxl
+    """areas, date and image times of a folder of Excel files (read from its first file)"""
     files = list_excels(folder)
     first = files[min(files)]
-    ws = openpyxl.load_workbook(first, read_only=True).worksheets[0]
-    times = [c for c in next(ws.iter_rows(min_row=1, max_row=1, values_only=True))[1:] if c]
     date = FILE_RE.match(first.name).group(2)
-    return dict(areas=sorted(files), date=f'{date[:2]}/{date[2:4]}/{date[4:]}' if len(date) == 8 else date,
-                first=str(times[0]) if times else '?', last=str(times[-1]) if times else '?', n_images=len(times))
+    info = dict(areas=sorted(files), date=f'{date[:2]}/{date[2:4]}/{date[4:]}' if len(date) == 8 else date,
+                first='?', last='?', n_images=0, error=None)
+    try:
+        d = mm.read_mother_excel(first)
+        t = np.sort(d.clock.unique())
+        hm = lambda m: f'{int(m // 60) % 24:02d}:{int(m % 60):02d}' if d.attrs.get('is_clock') else f'{m:.0f} min'
+        info.update(first=hm(t[0]), last=hm(t[-1]), n_images=len(t))
+    except Exception as e:  # noqa: BLE001
+        info['error'] = str(e)
+    return info
 
 
 def stamp_of(folders):
@@ -233,8 +238,11 @@ def page_experiments():
         try:
             info = folder_info(folder, stamp_of([folder]))
             a = info['areas']
-            st.success(f"**{len(a)} Excel files**, areas {a[0]}–{a[-1]}, date {info['date']}; "
-                       f"{info['n_images']} images from {info['first']} to {info['last']} (area {a[0]}).")
+            if info['error']:
+                st.error(f"{len(a)} Excel files (areas {a[0]}–{a[-1]}), but this file cannot be read: {info['error']}")
+            else:
+                st.success(f"**{len(a)} Excel files**, areas {a[0]}–{a[-1]}, date {info['date']}; "
+                           f"{info['n_images']} images from {info['first']} to {info['last']} (area {a[0]}).")
             with st.form('add_line', clear_on_submit=False, border=True):
                 f1, f2, f3, f4 = st.columns([2, 2, 1.3, 1.3])
                 cond = f1.text_input('Condition', placeholder='e.g. NIT+GEN',
@@ -287,7 +295,11 @@ def page_experiments():
         for p in problems:
             st.error(p)
         return
-    S, mothers = inspect(json.dumps(entries), stamp_of({e['folder'] for e in entries}))
+    try:
+        S, mothers = inspect(json.dumps(entries), stamp_of({e['folder'] for e in entries}))
+    except Exception as e:  # noqa: BLE001
+        st.error(f'An Excel file cannot be read: {e}')
+        return
     conds = list(dict.fromkeys(e['condition'] for e in entries))
     st.success(f"Everything can be read: **{len(conds)} conditions** ({', '.join(conds)}), "
                f"{int(S.n_areas.sum())} areas, {int(mothers.sum())} channels. "
@@ -312,7 +324,10 @@ def need_data():
     problems = mm.check_entries(entries)
     if problems:
         st.error('The experiments have problems (see **1 · Experiments**):\n\n- ' + '\n- '.join(problems)); st.stop()
-    S, _ = inspect(json.dumps(entries), stamp_of({e['folder'] for e in entries}))
+    try:
+        S, _ = inspect(json.dumps(entries), stamp_of({e['folder'] for e in entries}))
+    except Exception as e:  # noqa: BLE001
+        st.error(f'An Excel file cannot be read (see **1 · Experiments**): {e}'); st.stop()
     conds = list(dict.fromkeys(e['condition'] for e in entries))
     return entries, conds, float(S.last_image_min.min())
 
@@ -599,6 +614,12 @@ The notebooks (`01_…ipynb` to `04_…ipynb`) explain every step and every form
 its top cell changes without a division (a comment in the Excel) or the channel empties; lost mothers are left out
 where the whole trajectory is needed. Intervals (95 %) are bootstraps over **areas**: with one experiment per
 condition they do not include the variation between days.
+
+**Editing the Excel files by hand.** Every run reads the files again, so corrections are used at once (save the
+file first). A length typed in any cell is used (also in red, yellow or grey cells; `23,5` works); a number in the
+row below the mother adds a division, deleting it removes it; a comment in the mother row saying `sin división`,
+`lost` or `perdida` marks the mother as lost from there (delete it if you fixed the tracking by hand), other
+comments are just notes. Do not insert or delete rows or columns. See the README for details.
 
 **Problems.** If the interface does not react, look at the black window that opened with it (errors appear there).
 To stop the interface, close that window.
