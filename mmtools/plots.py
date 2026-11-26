@@ -416,3 +416,80 @@ def qb_alpha_beta(results, roles, colors, var_titles):
         ax.title.set_fontsize(12)
     axs[0, -1].legend(fontsize=9, loc='upper left', bbox_to_anchor=(1.02, 1.0))
     return fig
+
+
+# ================================================================================ growth curves
+def _darker(color, f=0.6):
+    from matplotlib.colors import to_rgb
+    return tuple(f * c for c in to_rgb(color))
+
+
+def _gap_split(x, *ys, gap):
+    """split arrays where consecutive x are more than `gap` apart (so lines are not drawn across missing bins)"""
+    br = np.flatnonzero(np.diff(x) > gap) + 1
+    return zip(np.split(x, br), *[np.split(y, br) for y in ys])
+
+
+def growth_curves(T, M, var, conditions, colors, label, t_end, max_lines=None, log=False, iqr=True, seed=0):
+    """
+    One panel per condition: every mother (thin, transparent) and the median (thick, with the interquartile band);
+    last panel: the medians of all the conditions together.
+    """
+    from matplotlib.collections import LineCollection
+    n = len(conditions) + 1
+    ncols = min(n, 3); nrows = int(np.ceil(n / ncols))
+    fig, axs = plt.subplots(nrows, ncols, figsize=(FULL_W, 3.9 * nrows), sharex=True, sharey=True,
+                            constrained_layout=True, squeeze=False)
+    axs = axs.ravel()
+    vals = T[var].to_numpy(float)
+    lo, hi = np.nanpercentile(vals, [1, 99]) if len(vals) else (0, 1)
+    if log:
+        pos = vals[vals > 0]
+        lo, hi = (np.nanpercentile(pos, 1) * 0.8, np.nanpercentile(pos, 99) * 1.25) if len(pos) else (1, 10)
+    else:
+        pad = 0.08 * (hi - lo); lo, hi = lo - pad, hi + pad
+    rng = np.random.default_rng(seed)
+    ts = np.unique(T.t)
+    gap = 1.5 * (np.min(np.diff(ts)) if len(ts) > 1 else 1.0)
+
+    def median_line(ax, m, color, lw, band_alpha, label=None):
+        for k, (x, md, q1, q3) in enumerate(_gap_split(m.t.to_numpy(float), m[f'{var}_median'].to_numpy(float),
+                                                     m[f'{var}_q25'].to_numpy(float), m[f'{var}_q75'].to_numpy(float), gap=gap)):
+            if iqr:
+                ax.fill_between(x, q1, q3, color=color if band_alpha < 0.2 else color, alpha=band_alpha, lw=0, zorder=2)
+            ax.plot(x, md, color=color if band_alpha < 0.2 else _darker(color), lw=lw, zorder=3,
+                    label=label if k == 0 else None, marker='o' if len(x) == 1 else None, ms=4)
+
+    for ax, c in zip(axs, conditions):
+        d = T[T.condition == c]
+        mothers = d.mother.unique()
+        if max_lines and len(mothers) > max_lines:
+            mothers = rng.choice(mothers, max_lines, replace=False)
+        segs = []
+        for _, g in d[d.mother.isin(mothers)].sort_values('t').groupby('mother'):
+            # the line is broken where a bin is missing (the mother was not measured there)
+            for xs, ys in _gap_split(g.t.to_numpy(float), g[var].to_numpy(float), gap=gap):
+                if len(xs) > 1: segs.append(np.c_[xs, ys])
+                elif len(xs) == 1: ax.plot(xs, ys, '.', ms=1.5, color=colors[c], alpha=0.25)
+        alpha = float(np.clip(6 / np.sqrt(max(len(mothers), 1)), 0.05, 0.4))
+        ax.add_collection(LineCollection(segs, colors=[colors[c]], linewidths=0.6, alpha=alpha, zorder=1))
+        median_line(ax, M[M.condition == c], colors[c], 3.0, 0.22)
+        ax.set_title(f'{c} ({d.mother.nunique()} mothers' + (f', {len(mothers)} drawn' if len(mothers) < d.mother.nunique() else '') + ')',
+                     color=colors[c])
+    ax = axs[len(conditions)]
+    for c in conditions:
+        median_line(ax, M[M.condition == c], colors[c], 2.6, 0.12, label=c)
+    ax.set_title('medians' + (' (band: 25–75 %)' if iqr else ''))
+    ax.legend(loc='best', fontsize=10)
+    for a in axs[n:]:
+        a.axis('off')
+    for a in axs[:n]:
+        a.set_xlim(0, t_end); a.tick_params(labelbottom=True)
+        if log: a.set_yscale('log')
+        a.set_ylim(lo, hi)
+    for a in axs[max(0, n - ncols):n]:
+        a.set_xlabel('time (min)')
+    for a in axs[::ncols]:
+        a.set_ylabel(label)
+    fig.suptitle(f'{label}: every mother (thin) and the median (thick)')
+    return fig

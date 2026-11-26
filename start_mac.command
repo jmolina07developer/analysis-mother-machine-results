@@ -15,11 +15,4 @@ if ! conda activate mmanalysis; then
     echo " The environment \"mmanalysis\" does not exist: double-click install_mac.command first."
     read -r -p " Press Enter to close."; exit 1
 fi
-echo
-echo " Mother machine analyses"
-echo " The interface opens in your web browser at http://localhost:8502"
-echo " Keep this window open while you use it; close it to stop the interface."
-echo
-open_cmd="open"; command -v open >/dev/null 2>&1 || open_cmd="xdg-open"
-(sleep 5; "$open_cmd" http://localhost:8502) >/dev/null 2>&1 &
-python -m streamlit run app.py --server.headless true --server.address localhost --server.port 8502 --browser.gatherUsageStats false --client.toolbarMode viewer
+python launch.py

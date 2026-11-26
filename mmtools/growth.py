@@ -243,3 +243,27 @@ def effects_over_time(IV, roles, t_end, width=30, step=15, cover=0.6, n_boot=100
                              lo=eb[(p, r)].quantile(0.025), hi=eb[(p, r)].quantile(0.975)))
     if progress: progress(len(starts), len(starts))
     return pd.DataFrame(rows)
+
+
+# ============================================================================ growth curves (every mother)
+def binned_trajectories(IV, t_end, width=10, cover=0.5):
+    """one row per mother and consecutive bin [k·width, (k+1)·width) up to t_end: v, lam, L, div_per_h at the bin centre"""
+    out = []
+    for lo in np.arange(0, t_end - 1e-9, width):
+        w = window_means(IV, lo, min(lo + width, t_end), cover)
+        if len(w):
+            out.append(w.assign(t=lo + width / 2))
+    return pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=KEYS + ['v', 'lam', 'L', 'div_per_h', 't'])
+
+
+def median_curves(T, conditions, min_mothers=5):
+    """median and quartiles of v, λ, L per condition and bin (bins with fewer than min_mothers mothers are left out)"""
+    g = T.groupby(['condition', 't'])
+    out = g.size().rename('n').to_frame()
+    for k in ('v', 'lam', 'L'):
+        out[f'{k}_median'] = g[k].median()
+        out[f'{k}_q25'] = g[k].quantile(0.25)
+        out[f'{k}_q75'] = g[k].quantile(0.75)
+    out = out[out.n >= min_mothers].reset_index()
+    out['condition'] = pd.Categorical(out.condition, categories=list(conditions), ordered=True)
+    return out.sort_values(['condition', 't']).reset_index(drop=True).assign(condition=lambda d: d.condition.astype(str))

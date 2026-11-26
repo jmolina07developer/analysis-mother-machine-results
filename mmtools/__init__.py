@@ -19,5 +19,6 @@ from .analyses import (Dataset, Phenotypes, AnalysisResult, load_dataset, divisi
                        find_phenotypes, division_phenotypes, length_phenotypes, lengths_in_division_order,
                        compare_phenotypes, run_division_phenotypes, run_length_phenotypes,
                        GrowthSplit, growth_split, run_growth_bliss, QuantileBlissSet, quantile_bliss_analysis,
-                       quantile_bliss_windows, run_quantile_bliss, ANALYSES)
+                       quantile_bliss_windows, run_quantile_bliss, GrowthCurves, growth_curves,
+                       run_growth_curves, ANALYSES)
 from . import growth, quantile_bliss

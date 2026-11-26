@@ -50,15 +50,19 @@ class Dataset:
 def load_dataset(experiments, step=10, t_end=None, condition_colors=None, base=None):
     """
     Read every Excel file of the experiments (see config.Entry) and set the time grid
-    step, 2·step, ..., t_end (min since time 0). t_end None -> the latest time all the entries have images for.
+    step, 2·step, ..., t_end (min since time 0). t_end None -> the latest time all the entries have images for;
+    'max' -> the last image of any entry.
     """
     entries = as_entries(experiments)
     LM, summary = load_experiments(entries, base=base)
     conditions = list(dict.fromkeys(e.condition for e in entries))
+    to_each_end = t_end == 'max'                       # each condition up to its own last image: no warnings
+    if to_each_end:
+        t_end = float(np.floor(LM.t.max() / step) * step)
     t_end = default_t_end(LM, step) if t_end is None else float(t_end)
     grid = time_grid(t_end, step)
     msgs = [f'{LM.mother.nunique()} channels in {summary.n_areas.sum()} areas; analysis up to {t_end:g} min']
-    short = summary[summary.last_image_min < t_end]
+    short = summary[summary.last_image_min < t_end] if not to_each_end else summary.iloc[:0]
     for r in short.itertuples():
         msgs.append(f'WARNING: {r.condition} ({r.experiment}) has images only up to {r.last_image_min:g} min, '
                     f'before the end of the window ({t_end:g} min)')
@@ -564,9 +568,72 @@ def run_quantile_bliss(experiments, roles, window, t_end=None, variables=('v', '
                           dict(dataset=ds, quantile_bliss=S))
 
 
+# ============================================================================ growth curves
+@dataclass
+class GrowthCurves:
+    """velocity, rate and length of every mother along time (binned), and the median of each condition"""
+    T: pd.DataFrame               # one row per mother and time bin: t, v, lam, L, div_per_h
+    M: pd.DataFrame               # one row per condition and bin: n, median, q25, q75 of v, lam, L
+    conditions: list
+    colors: dict
+    unit: str
+    width: float
+    t_end: float
+    settings: dict
+
+    @property
+    def labels(self):
+        return gr.labels(self.unit)
+
+    def fig(self, var, max_lines=None, log=False, iqr=True, seed=0):
+        return mp.growth_curves(self.T, self.M, var, self.conditions, self.colors, self.labels[var], self.t_end,
+                                max_lines=max_lines, log=log, iqr=iqr, seed=seed)
+
+    def figures(self, variables=('v', 'lam', 'L'), max_lines=None, log_length=False, iqr=True):
+        return {f'curves_{v}': self.fig(v, max_lines, log=(v == 'L' and log_length), iqr=iqr) for v in variables}
+
+    def tables(self):
+        return {'median_curves': self.M, 'mothers_binned': self.T.drop(columns='mother')}
+
+
+def growth_curves(ds, width=10, cover=0.5, dt_range=(3, 25), um_per_px=None, min_mothers=5):
+    """
+    Every mother: time-weighted v, λ and L in consecutive bins of `width` min (as in notebook 03, one value per
+    mother and bin); the median and quartiles of each condition in each bin with at least `min_mothers` mothers.
+    """
+    IV = gr.growth_intervals(ds.LM, dt_range, um_per_px)
+    IV = IV[IV.t_mid < ds.t_end].reset_index(drop=True)
+    if IV.empty:
+        raise ValueError('no pair of consecutive images with a length in both: check the Excel files and the '
+                         '"intervals between images allowed" setting')
+    T = gr.binned_trajectories(IV, ds.t_end, width, cover)
+    if T.empty:
+        raise ValueError(f'no mother covers {cover:.0%} of any {width:g}-min bin: use wider bins or a lower coverage')
+    M = gr.median_curves(T, ds.conditions, min_mothers)
+    unit = 'µm' if um_per_px else 'px'
+    return GrowthCurves(T, M, ds.conditions, ds.colors, unit, width, ds.t_end,
+                        dict(width=width, cover=cover, dt_range=list(dt_range), um_per_px=um_per_px, min_mothers=min_mothers))
+
+
+def run_growth_curves(experiments, t_end=None, width=10, cover=0.5, dt_range=(3, 25), um_per_px=None,
+                      variables=('v', 'lam', 'L'), max_lines=None, log_length=False, iqr=True, min_mothers=5,
+                      condition_colors=None, base=None, progress=None):
+    """Notebook 05 in one call: velocity, rate and length along time, every mother and the median."""
+    ds = load_dataset(experiments, step=1, t_end='max' if t_end is None else t_end,
+                      condition_colors=condition_colors, base=base)
+    G = growth_curves(ds, width, cover, dt_range, um_per_px, min_mothers)
+    if progress: progress(1, 1)
+    settings = dict(t_end=t_end, width=width, cover=cover, dt_range=list(dt_range), um_per_px=um_per_px,
+                    variables=list(variables), max_lines=max_lines, log_length=log_length, iqr=iqr, min_mothers=min_mothers)
+    msgs = [m for m in ds.messages if not m.startswith('WARNING')]       # here each condition is drawn up to its own end
+    return AnalysisResult('05_growth_curves', settings, ds.experiments, G.figures(variables, max_lines, log_length, iqr),
+                          {**G.tables(), 'experiments': ds.summary}, msgs, dict(dataset=ds, curves=G))
+
+
 ANALYSES = {
     '01_division_phenotypes': run_division_phenotypes,
     '02_length_phenotypes': run_length_phenotypes,
     '03_growth_rate_length_bliss': run_growth_bliss,
     '04_quantile_bliss': run_quantile_bliss,
+    '05_growth_curves': run_growth_curves,
 }

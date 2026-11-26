@@ -205,6 +205,27 @@ def list_excels(folder):
     return out
 
 
+def _read_with_retries(p, tries=3):
+    """
+    read_mother_excel with a few retries when the file cannot be opened yet (a cloud folder such as OneDrive that is
+    still downloading it, a network drive, Excel saving it). Data errors are not retried; every error names the file.
+    """
+    import time
+    import zipfile
+    for k in range(tries):
+        try:
+            return read_mother_excel(p)
+        except (OSError, zipfile.BadZipFile) as err:
+            if k == tries - 1:
+                msg = str(err) if p.name in str(err) else f'{p.name}: {err}'
+                raise type(err)(msg) from None
+            time.sleep(1.5 * (k + 1))
+        except ValueError as err:
+            raise ValueError(str(err) if p.name in str(err) else f'{p.name}: {err}') from None
+        except Exception as err:                                          # anything else: say which file
+            raise ValueError(f'{p.name} cannot be read ({type(err).__name__}: {err})') from None
+
+
 # ------------------------------------------------------------------ all the experiments
 def load_experiments(experiments, base=None):
     """
@@ -229,11 +250,7 @@ def load_experiments(experiments, base=None):
         if folder not in cache:                                          # read each folder once
             cache[folder] = {}
             for a, p in files.items():
-                try:
-                    cache[folder][a] = read_mother_excel(p)
-                except Exception as err:                             # say which file
-                    msg = str(err)
-                    raise ValueError(msg if p.name in msg else f'{p.name}: {msg}') from None
+                cache[folder][a] = _read_with_retries(p)
         sheets = cache[folder]
         want = parse_areas(e.areas)
         areas = sorted(sheets) if want is None else sorted(want)

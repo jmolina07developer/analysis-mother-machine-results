@@ -22,11 +22,5 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-echo.
-echo  Mother machine analyses
-echo  The interface opens in your web browser at http://localhost:8502
-echo  Keep this window open while you use it; close it to stop the interface.
-echo.
-start "" /b cmd /c "timeout /t 6 /nobreak >nul & start "" http://localhost:8502"
-python -m streamlit run app.py --server.headless true --server.address localhost --server.port 8502 --browser.gatherUsageStats false --client.toolbarMode viewer
-pause
+python launch.py
+if errorlevel 1 pause

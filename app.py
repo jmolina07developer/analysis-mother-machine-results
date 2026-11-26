@@ -9,10 +9,13 @@ It does exactly what the notebooks do (it calls the same functions of mmtools) a
 """
 import io
 import json
+import logging
 import os
 import re
 import subprocess
 import sys
+import time
+import traceback
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -32,12 +35,121 @@ st.set_page_config(page_title='Mother machine · analyses', page_icon='📊', la
 MEMORY = Path.home() / '.mother_machine_analyses.json'
 COLUMNS = ['folder', 'condition', 'areas', 'flow_start', 'name']
 ANALYSES = {
-    'divisions': dict(page='2 · Division phenotypes', key='01_division_phenotypes', run=mm.run_division_phenotypes),
-    'lengths': dict(page='3 · Length phenotypes', key='02_length_phenotypes', run=mm.run_length_phenotypes),
-    'growth': dict(page='4 · Rate × length and Bliss', key='03_growth_rate_length_bliss', run=mm.run_growth_bliss),
-    'quantiles': dict(page='5 · Bliss on quantiles', key='04_quantile_bliss', run=mm.run_quantile_bliss),
+    'curves': dict(page='2 · Growth curves', key='05_growth_curves', run=mm.run_growth_curves),
+    'divisions': dict(page='3 · Division phenotypes', key='01_division_phenotypes', run=mm.run_division_phenotypes),
+    'lengths': dict(page='4 · Length phenotypes', key='02_length_phenotypes', run=mm.run_length_phenotypes),
+    'growth': dict(page='5 · Rate × length and Bliss', key='03_growth_rate_length_bliss', run=mm.run_growth_bliss),
+    'quantiles': dict(page='6 · Bliss on quantiles', key='04_quantile_bliss', run=mm.run_quantile_bliss),
 }
 PAGES = ['1 · Experiments'] + [a['page'] for a in ANALYSES.values()] + ['Help']
+
+
+# ============================================================================================== log and errors
+def _logger():
+    """log file: the one given by the launcher (MM_LOG), otherwise logs/interface.log (or the home folder)"""
+    lg = logging.getLogger('mm_interface')
+    if lg.handlers:
+        return lg, Path(lg.handlers[0].baseFilename) if hasattr(lg.handlers[0], 'baseFilename') else None
+    lg.setLevel(logging.INFO)
+    for f in (os.environ.get('MM_LOG'), HERE / 'logs' / 'interface.log', Path.home() / 'mother_machine_interface.log'):
+        if not f:
+            continue
+        try:
+            Path(f).parent.mkdir(parents=True, exist_ok=True)
+            h = logging.FileHandler(f, encoding='utf-8')
+            h.setFormatter(logging.Formatter('%(asctime)s  %(levelname)s  %(message)s', '%Y-%m-%d %H:%M:%S'))
+            lg.addHandler(h)
+            return lg, Path(f)
+        except Exception:
+            continue
+    lg.addHandler(logging.NullHandler())
+    return lg, None
+
+
+LOG, LOG_FILE = _logger()
+ONEDRIVE_TIP = ('If the files are in **OneDrive** (or another cloud folder), make sure they are really on this computer: '
+                'right-click the folder › **Always keep on this device**, wait until the cloud icons turn into green '
+                'ticks, and try again. Copying the data to a normal local folder (e.g. Documents) also solves it.')
+
+
+def explain(e):
+    """(title, list of things to do) for an error, in plain words"""
+    msg, low, name = str(e), str(e).lower(), type(e).__name__
+    if isinstance(e, MemoryError):
+        return ('The computer ran out of memory', [
+            'Close other programs and press ▶ Run again.',
+            'Use fewer bootstrap resamples (in "More settings"), fewer conditions or a shorter time range.'])
+    if isinstance(e, PermissionError) or 'permission denied' in low or 'being used by another process' in low:
+        return ('A file or folder is locked or cannot be written', [
+            'Close the Excel files and any figure or table of the results that is open in another program '
+            '(Excel, an image viewer), then press ▶ Run again.',
+            'If the results folder is in OneDrive, wait until OneDrive finishes syncing, or choose a results folder '
+            'outside OneDrive (panel on the left, "Choose the results folder").',
+            'Check that you are allowed to create files in the results folder.'])
+    if isinstance(e, zipfile.BadZipFile) or 'zip file' in low or 'invalidfile' in name.lower():
+        return ('An Excel file is damaged or is not a real .xlsx file', [
+            'Open that file in Excel and save it again as **Excel Workbook (.xlsx)** with the same name.',
+            ONEDRIVE_TIP + ' (A file that is still downloading looks damaged.)'])
+    if isinstance(e, (FileNotFoundError, NotADirectoryError)):
+        return ('A file or folder was not found', [
+            'Check the folders in **1 · Experiments**: they may have been moved, renamed or deleted.', ONEDRIVE_TIP])
+    if isinstance(e, TimeoutError) or 'timed out' in low or 'cloud' in low:
+        return ('Reading the files took too long', [ONEDRIVE_TIP, 'Check that the network drive (if any) is connected.'])
+    if isinstance(e, OSError):
+        return ('The computer could not read or write a file', [
+            ONEDRIVE_TIP,
+            'On Windows, very long paths can fail: move the data or the results folder to a shorter path '
+            '(e.g. C:\\data) and try again.',
+            'Check that the disk is not full.'])
+    if isinstance(e, ValueError):
+        return ('The data or the settings do not fit', [
+            'The message above says which file, condition or setting is the problem: fix it and press ▶ Run again.',
+            'Check the lines in **1 · Experiments** (areas, conditions, flow start) and the settings of this page.',
+            'If an Excel file is named, open it and check that its layout is the one written by the pipeline '
+            '(row "hora", row "foto", two rows per channel).'])
+    return ('Something unexpected went wrong', [
+        'Press ▶ Run again. If it happens again, close the black window of the interface and open it again.',
+        'If it keeps happening, send the log file (below) and a screenshot to whoever maintains the program.'])
+
+
+def show_error(e, where=''):
+    """error card: what happened, what to do, technical details; everything goes to the log file too"""
+    title, todo = explain(e)
+    LOG.error('%s %s: %s\n%s', where, type(e).__name__, e, ''.join(traceback.format_exception(e)))
+    st.error(f'**{title}**' + (f' ({where})' if where else '') + f'\n\n{e}')
+    st.markdown('**What to do**\n\n' + '\n'.join(f'{i}. {t}' for i, t in enumerate(todo, 1)))
+    with st.expander('Technical details (for whoever maintains the program)'):
+        st.code(''.join(traceback.format_exception(e))[-4000:], language=None)
+        if LOG_FILE:
+            st.caption(f'Everything is also written to the log file: `{LOG_FILE}`')
+            if st.button('Open the folder of the log file', key=f'log_{where}_{abs(hash(str(e))) % 10**8}'):
+                open_path(LOG_FILE.parent)
+
+
+def norm_path(s):
+    """a path as typed or pasted: quotes and spaces removed (Windows 'Copy as path' adds quotes), ~ expanded;
+    a file (e.g. one of the Excel files) is replaced by its folder"""
+    s = str(s or '').strip().strip('"').strip("'").strip()
+    if not s:
+        return ''
+    p = Path(os.path.expanduser(s))
+    try:
+        if p.is_file():
+            p = p.parent
+    except OSError:
+        pass
+    return str(p)
+
+
+def writable(folder):
+    """'' if results can be written in folder, otherwise the reason"""
+    try:
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        t = Path(folder) / f'.write_test_{os.getpid()}'
+        t.write_text('ok'); t.unlink()
+        return ''
+    except Exception as e:  # noqa: BLE001
+        return str(e)
 
 
 # ============================================================================================== helpers
@@ -85,9 +197,19 @@ def dialog(kind, title):
             f'r.attributes("-topmost", True); print({call})')
     try:
         out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=900)
-        return out.stdout.strip() or None
-    except Exception:
+    except subprocess.TimeoutExpired:
+        st.warning('The window to choose was open for more than 15 minutes and was closed. Try again, or paste the path.')
         return None
+    except Exception as e:  # noqa: BLE001
+        out = None; err = str(e)
+    if out is not None and out.returncode == 0:
+        return norm_path(out.stdout.strip()) or None                    # '' = the user pressed Cancel
+    err = err if out is None else (out.stderr.strip().splitlines() or ['?'])[-1]
+    LOG.warning('folder dialog failed: %s', err)
+    st.warning('The window to choose a folder could not be opened on this computer. **Paste the path in the box '
+               'instead**: on Windows, Shift + right-click the folder › *Copy as path*; on a Mac, right-click the '
+               'folder, hold the Option key › *Copy "…" as Pathname*.')
+    return None
 
 
 def clean_table(df):
@@ -95,6 +217,7 @@ def clean_table(df):
     df = pd.DataFrame(df).reindex(columns=COLUMNS)
     df = df.astype(object).where(df.notna(), '')
     df = df.map(lambda x: str(x).strip())
+    df['folder'] = df.folder.map(norm_path)
     return df[(df.folder != '') | (df.condition != '')].reset_index(drop=True)
 
 
@@ -178,17 +301,22 @@ st.sidebar.title('📊 Mother machine · analyses')
 page = st.sidebar.radio('Go to', PAGES, key='page')
 st.sidebar.divider()
 st.sidebar.subheader('Results folder')
-if st.sidebar.button('📂 Choose the results folder…', width='stretch'):
+if st.sidebar.button('📂 Choose the results folder…', width='stretch',
+                     help='A window opens to choose the folder (if you do not see it, look for it in the taskbar / Dock)'):
     r = dialog('folder', 'Folder where the results are saved')
     if r:
         st.session_state.results_dir = r
         st.session_state.pop('results_dir_field', None)
 rd = st.sidebar.text_input('Results are saved in', value=st.session_state.results_dir, key='results_dir_field',
                            help='Each run is saved in <this folder>/<analysis>/<run name>/')
-if rd != st.session_state.results_dir:
-    st.session_state.results_dir = rd
+if norm_path(rd) != st.session_state.results_dir:
+    st.session_state.results_dir = norm_path(rd) or str(HERE / 'results')
 remember(results_dir=st.session_state.results_dir)
 RESULTS = Path(st.session_state.results_dir).expanduser()
+if 'results_ok' not in st.session_state or st.session_state.get('results_checked') != str(RESULTS):
+    st.session_state.results_ok = writable(RESULTS); st.session_state.results_checked = str(RESULTS)
+if st.session_state.results_ok:
+    st.sidebar.error(f'Results cannot be saved in this folder ({st.session_state.results_ok}). Choose another one.')
 if st.sidebar.button('Open the results folder', disabled=not RESULTS.exists(), width='stretch'):
     open_path(RESULTS)
 st.sidebar.divider()
@@ -207,8 +335,22 @@ if st.sidebar.button('↩ Load a previous run (settings.json)…', width='stretc
                     st.session_state.settings[key] = sets
                     remember(settings=st.session_state.settings)
             st.sidebar.success(f'Loaded: {len(exps)} lines' + (f' and the settings of {an}' if an else ''))
-        except Exception as e:
-            st.sidebar.error(f'Could not read {f}: {e}')
+        except Exception as e:  # noqa: BLE001
+            LOG.warning('could not load %s: %s', f, e)
+            st.sidebar.error(f'Could not read {f}: {e}. Choose the settings.json inside a results folder.')
+with st.sidebar.expander('🆘 Something is not working?'):
+    st.markdown(f"""
+- **Stuck on "Running…" / "Reading the Excel files…"** for minutes: the files are probably in OneDrive and are
+  being downloaded. Right-click the data folder › *Always keep on this device*, or copy the data to a local folder.
+- **To stop a run**: press *Stop* (top right of the page), or close the black window and open the interface again.
+- **The page is grey / says "Connecting"**: the black window was closed or the computer went to sleep. Open the
+  interface again (start_windows.bat / start_mac.command).
+- **"Choose…" does nothing**: the window may be hidden behind the browser (look in the taskbar), or paste the path.
+- **Error about a file being used / permission**: close Excel and any open figure, try again.
+- More in **Help**. Log file: `{LOG_FILE}`
+""")
+    if LOG_FILE and st.button('Open the folder of the log file', key='sidebar_log'):
+        open_path(LOG_FILE.parent)
 
 
 # ============================================================================================== 1. experiments
@@ -233,7 +375,9 @@ def page_experiments():
             st.session_state.new_folder = r
     folder = c2.text_input('Folder', value=st.session_state.new_folder, label_visibility='collapsed',
                            placeholder='…or paste the path of the folder here')
+    folder = norm_path(folder)
     st.session_state.new_folder = folder
+    c1.caption('A window opens (look for it in the taskbar if you do not see it).')
     if folder:
         try:
             info = folder_info(folder, stamp_of([folder]))
@@ -262,7 +406,10 @@ def page_experiments():
                         st.rerun()
             st.caption('You can add several lines from the same folder (one per condition) before choosing another one.')
         except FileNotFoundError as e:
-            st.error(str(e))
+            st.error(f'{e}\n\nCheck the path: it must be the folder that contains the `…_longitud_madres.xlsx` '
+                     'files (usually `Stacks/Excel`). ' + ONEDRIVE_TIP)
+        except Exception as e:  # noqa: BLE001
+            show_error(e, 'reading the folder')
 
     st.subheader('Lines')
     st.caption('Edit any cell directly. To delete a line, select it (left edge) and press Delete, or use the bin icon.')
@@ -298,7 +445,7 @@ def page_experiments():
     try:
         S, mothers = inspect(json.dumps(entries), stamp_of({e['folder'] for e in entries}))
     except Exception as e:  # noqa: BLE001
-        st.error(f'An Excel file cannot be read: {e}')
+        show_error(e, 'reading the Excel files')
         return
     conds = list(dict.fromkeys(e['condition'] for e in entries))
     st.success(f"Everything can be read: **{len(conds)} conditions** ({', '.join(conds)}), "
@@ -327,7 +474,7 @@ def need_data():
     try:
         S, _ = inspect(json.dumps(entries), stamp_of({e['folder'] for e in entries}))
     except Exception as e:  # noqa: BLE001
-        st.error(f'An Excel file cannot be read (see **1 · Experiments**): {e}'); st.stop()
+        show_error(e, 'reading the Excel files of 1 · Experiments'); st.stop()
     conds = list(dict.fromkeys(e['condition'] for e in entries))
     return entries, conds, float(S.last_image_min.min())
 
@@ -364,8 +511,8 @@ def window_input(key, t_max, label='Window of the analysis (min since time 0)'):
     w = [min(max(0.0, float(w[0])), hi), min(float(w[1]), hi)]
     if w[0] >= w[1]: w = [max(0.0, hi - 45), hi]
     return st.slider(label, 0.0, hi, (w[0], w[1]), step=5.0, format='%.0f',
-                     help='The per-mother velocity, rate and length are averaged over this window. Use the time-course '
-                          'figure of 4 · Rate × length to choose it: where the effects have settled.')
+                     help='The per-mother velocity, rate and length are averaged over this window. Use 2 · Growth curves '
+                          'to choose it: where the effects have settled.')
 
 
 def run_box(key, title, runner, kwargs, settings):
@@ -375,26 +522,45 @@ def run_box(key, title, runner, kwargs, settings):
     name = c1.text_input('Name of this run (folder of the results)', value=default, key=f'{key}_run_name')
     c2.write(''); c2.write('')
     go = c2.button('▶ Run', type='primary', width='stretch', key=f'{key}_run')
+    st.caption('While it runs, do not change page or settings (that stops it). To stop it on purpose: **Stop**, top '
+               'right of the page.')
     if not go:
+        return
+    if st.session_state.results_ok:
+        st.error(f'Results cannot be saved in `{RESULTS}` ({st.session_state.results_ok}). Choose another results '
+                 'folder in the panel on the left.')
         return
     st.session_state.settings[key] = {**settings, 'run_name': name}
     remember(settings=st.session_state.settings)
-    bar = st.progress(0.0, text='Reading the Excel files…')
-    prog = lambda d, t: bar.progress(min(d / max(t, 1), 1.0), text=f'Bootstrap… {d}/{t}')
-    try:
-        res = runner(progress=prog, **kwargs)
-    except ValueError as e:
-        bar.empty(); st.error(str(e)); return
-    except Exception as e:  # noqa: BLE001
-        bar.empty(); st.error('Something went wrong:'); st.exception(e); return
-    bar.progress(1.0, text='Saving…')
-    out = RESULTS / ANALYSES[key]['key'] / safe_name(name)
-    if out.exists() and any(out.iterdir()):
-        k = 2
-        while (out.parent / f'{out.name}_{k}').exists(): k += 1
-        out = out.parent / f'{out.name}_{k}'
-    res.save(out, close=True)
-    bar.empty()
+    LOG.info('RUN %s %s settings=%s', ANALYSES[key]['key'], name, json.dumps(settings, default=str))
+    t0 = time.time()
+    with st.status(f'Running {ANALYSES[key]["page"][4:]}…', expanded=True) as status:
+        st.write('① Reading the Excel files and computing. With many areas this takes from a few seconds to a '
+                 'couple of minutes; if it stays here much longer, see 🆘 on the left (OneDrive).')
+        bar = st.progress(0.0, text='working…')
+        prog = lambda d, t: bar.progress(min(d / max(t, 1), 1.0),
+                                         text=f'resampling {d}/{t} · {time.time() - t0:.0f} s')
+        try:
+            res = runner(progress=prog, **kwargs)
+        except Exception as e:  # noqa: BLE001
+            status.update(label='Stopped with an error (see below)', state='error', expanded=False)
+            show_error(e, 'while computing')
+            return
+        t1 = time.time()
+        st.write(f'② Computed in {t1 - t0:.0f} s. Saving the figures and tables…')
+        out = RESULTS / ANALYSES[key]['key'] / safe_name(name)
+        if out.exists() and any(out.iterdir()):
+            k = 2
+            while (out.parent / f'{out.name}_{k}').exists(): k += 1
+            out = out.parent / f'{out.name}_{k}'
+        try:
+            res.save(out, close=True)
+        except Exception as e:  # noqa: BLE001
+            status.update(label='The results could not be saved (see below)', state='error', expanded=False)
+            show_error(e, f'saving in {out}')
+            return
+        status.update(label=f'Done in {time.time() - t0:.0f} s · saved in {out}', state='complete', expanded=False)
+    LOG.info('DONE %s -> %s (%.0f s)', ANALYSES[key]['key'], out, time.time() - t0)
     st.session_state.runs[key] = dict(folder=str(out), res=res)
 
 
@@ -409,15 +575,24 @@ def show_run(key, tables):
     c1, c2, _ = st.columns([1, 1, 2])
     if c1.button('📂 Open the folder', key=f'{key}_open'):
         open_path(folder)
-    c2.download_button('⬇ Download all (zip)', data=zip_folder(folder), file_name=f'{folder.parent.name}_{folder.name}.zip',
-                       key=f'{key}_zip')
+    if not folder.exists():
+        st.warning(f'The folder `{folder}` no longer exists (moved or deleted?). Run the analysis again.')
+        return
+    try:
+        c2.download_button('⬇ Download all (zip)', data=zip_folder(folder),
+                           file_name=f'{folder.parent.name}_{folder.name}.zip', key=f'{key}_zip')
+    except Exception as e:  # noqa: BLE001
+        c2.caption(f'(zip not available: {e})')
     for m in res.messages:
         (st.warning if m.startswith('WARNING') else st.caption)(m)
     for title, t in tables(res):
         st.markdown(f'**{title}**')
         st.dataframe(t, width='stretch')
     for png in sorted(folder.glob('*.png')):
-        st.image(str(png), caption=png.stem, width='stretch')
+        try:
+            st.image(str(png), caption=png.stem, width='stretch')
+        except Exception as e:  # noqa: BLE001
+            st.caption(f'{png.name} cannot be shown here ({e}); open the folder to see it.')
 
 
 def fmt_fractions(res, key):
@@ -425,9 +600,62 @@ def fmt_fractions(res, key):
     return P.fraction_table() if P is not None else res.tables['fractions']
 
 
+def page_curves():
+    key = 'curves'
+    st.title(ANALYSES[key]['page'])
+    st.markdown('The **elongation velocity** $v = \\Delta L/\\Delta t$, the **elongation rate** '
+                '$\\lambda = \\Delta \\ln L/\\Delta t$ and the **length** $L$ of every mother along time: each mother '
+                'as a thin line in the background and the **median** of each condition as a thick line (with the '
+                '25–75 % band), one panel per condition plus one with all the medians. Same as notebook '
+                '`05_growth_curves.ipynb`.')
+    entries, conds, t_max = need_data()
+    t_all = max(t_max, float(inspect(json.dumps(entries), stamp_of({e['folder'] for e in entries}))[0].last_image_min.max()))
+    with st.container(border=True):
+        c1, c2, c3 = st.columns(3)
+        te = c1.number_input('Draw up to (min since time 0)', 0.0, float(np.ceil(t_all)),
+                             float(min(get(key, 't_end', 0) or 0, np.ceil(t_all))), 10.0,
+                             help=f'0 = everything: each condition up to its last image (the longest goes to {t_all:.0f} min).')
+        width = c2.number_input('Time bin (min)', 2.0, 120.0, float(get(key, 'width', 10)), 1.0,
+                                help='Each mother gets one value per bin (time-weighted over its pairs of images in the '
+                                     'bin). Wider bins = smoother lines; narrower = more detail but noisier, especially '
+                                     'the rate. It should be at least the time between two images.')
+        names = {'v': 'velocity', 'lam': 'rate', 'L': 'length'}
+        variables = c3.multiselect('What to draw', list(names), default=get(key, 'variables', ['v', 'lam', 'L']),
+                                   format_func=names.get)
+        c1, c2, c3, c4 = st.columns(4)
+        max_lines = c1.number_input('Mothers drawn per condition', 0, 5000, int(get(key, 'max_lines', 0) or 0), 50,
+                                    help='0 = all. With many mothers, drawing a random sample is clearer (the medians '
+                                         'always use all of them).')
+        min_n = c2.number_input('Fewest mothers for a median', 1, 100, int(get(key, 'min_mothers', 5)), 1,
+                                help='Bins with fewer mothers have no median point')
+        iqr = c3.checkbox('25–75 % band', value=get(key, 'iqr', True))
+        log_l = c4.checkbox('Length on a log scale', value=get(key, 'log_length', False),
+                            help='Exponential growth looks like a straight line')
+        with st.expander('More settings'):
+            c1, c2, c3 = st.columns(3)
+            um = c1.number_input('µm per pixel', 0.0, 10.0, float(get(key, 'um_per_px', 0) or 0), 0.001, format='%.4f',
+                                 help='0 = keep pixels')
+            cover = c2.slider('A mother counts in a bin if its intervals cover at least', 0.1, 1.0,
+                              float(get(key, 'cover', 0.5)), 0.05, help='fraction of the bin')
+            dtr = c3.slider('Intervals between images allowed (min)', 0.0, 60.0,
+                            tuple(float(x) for x in get(key, 'dt_range', [3, 25])), 1.0,
+                            help='Pairs of images further apart (e.g. across a pause of the imaging) are not used')
+        if not variables:
+            st.warning('Choose at least one thing to draw.'); st.stop()
+        sets = dict(t_end=te or None, width=width, variables=variables, max_lines=max_lines or None, min_mothers=min_n,
+                    iqr=iqr, log_length=log_l, um_per_px=um or None, cover=cover, dt_range=list(dtr))
+        run_box(key, 'curves', mm.run_growth_curves,
+                dict(experiments=entries, t_end=te or None, width=width, cover=cover, dt_range=tuple(dtr),
+                     um_per_px=um or None, variables=variables, max_lines=max_lines or None, log_length=log_l, iqr=iqr,
+                     min_mothers=min_n), sets)
+    show_run(key, lambda r: [('Number of mothers in each bin (rows: centre of the bin, min)',
+                              r.tables['median_curves'].pivot(index='t', columns='condition', values='n')
+                              .reindex(columns=[c for c in conds if c in set(r.tables['median_curves'].condition)]))])
+
+
 def page_divisions():
     key = 'divisions'
-    st.title('2 · Division phenotypes')
+    st.title(ANALYSES['divisions']['page'])
     st.markdown('Each mother as its **cumulative number of divisions** $N(t)$ on a time grid (e.g. `0001111222233`); '
                 'all the mothers clustered together; heatmaps ordered by the dendrogram; **fraction of each phenotype '
                 'in each condition**. Same as notebook `01_division_phenotypes.ipynb`.')
@@ -453,7 +681,7 @@ def page_divisions():
 
 def page_lengths():
     key = 'lengths'
-    st.title('3 · Length phenotypes')
+    st.title(ANALYSES['lengths']['page'])
     st.markdown('Each mother as the vector of its **length** $L(t)$: saw-tooth = dividing, flat = arrested, brighter '
                 'and brighter = filament. Clustering, heatmaps, fractions, and the comparison with the division '
                 'phenotypes. Same as notebook `02_length_phenotypes.ipynb`.')
@@ -489,7 +717,7 @@ def page_lengths():
 
 def page_growth():
     key = 'growth'
-    st.title('4 · Rate × length and Bliss')
+    st.title(ANALYSES['growth']['page'])
     st.markdown('The elongation velocity of each mother split **exactly** into rate × length, $v = \\lambda L$. Given a '
                 'control, two drugs and their combination: the **effect of each drug on each part** and the **Bliss '
                 'prediction** of the combination, in a window of time. Same as notebook '
@@ -524,7 +752,7 @@ def page_growth():
 
 def page_quantiles():
     key = 'quantiles'
-    st.title('5 · Bliss on quantiles')
+    st.title(ANALYSES['quantiles']['page'])
     st.markdown('Bliss on the **whole distributions** of velocity, rate and length: Bliss at every rank, the effects as '
                 '**vectors in 3-d**, and **how much of each drug is in the combination**, the plane '
                 '$Q_{AB}\\approx Q_{ctrl}\\,\\rho_A^{\\alpha}\\rho_B^{\\beta}$ ((1,1) = Bliss, (0,1) = B alone, '
@@ -582,12 +810,12 @@ def page_quantiles():
 
 def page_help():
     st.title('Help')
-    st.markdown("""
+    st.markdown(f"""
 **What this is.** A point-and-click version of the analysis notebooks of this folder. It reads the Excel sheets of
 the mother cells written by the mother machine pipeline (`Stacks/Excel/<area>-<date>_longitud_madres.xlsx`) and
 runs the same analyses with the same code.
 
-**How to use it**
+### How to use it
 
 1. **1 · Experiments**: choose each folder of Excel files and say which condition each group of areas is (and, if
    you know it, when the flow started: that is time 0). The page checks that everything can be read.
@@ -599,36 +827,72 @@ runs the same analyses with the same code.
 
 The experiments and the last settings of each analysis are remembered the next time you open the interface.
 
-**The analyses**
+### The analyses
 
-| page | what it answers |
+| page | what it shows |
 |---|---|
-| 2 · Division phenotypes | which division patterns there are, and how often each condition shows each one |
-| 3 · Length phenotypes | the same with the length (filaments, arrested cells) |
-| 4 · Rate × length and Bliss | does a drug change the velocity through the rate or through the length; is the combination what Bliss predicts |
-| 5 · Bliss on quantiles | the same on the whole distributions; how much of each drug is in the combination (α, β) |
+| 2 · Growth curves | velocity, rate and length of every mother along time, and the median of each condition |
+| 3 · Division phenotypes | which division patterns there are, and how often each condition shows each one |
+| 4 · Length phenotypes | the same with the length (filaments, arrested cells) |
+| 5 · Rate × length and Bliss | does a drug change the velocity through the rate or through the length; is the combination what Bliss predicts |
+| 6 · Bliss on quantiles | the same on the whole distributions; how much of each drug is in the combination (α, β) |
 
-The notebooks (`01_…ipynb` to `04_…ipynb`) explain every step and every formula in detail.
+The notebooks (`01_…ipynb` to `05_…ipynb`) explain every step and every formula in detail.
 
-**Conventions.** Time 0 is the flow start if given, otherwise the first image of the folder. A mother is lost when
-its top cell changes without a division (a comment in the Excel) or the channel empties; lost mothers are left out
-where the whole trajectory is needed. Intervals (95 %) are bootstraps over **areas**: with one experiment per
-condition they do not include the variation between days.
+### If it gets stuck
 
-**Editing the Excel files by hand.** Every run reads the files again, so corrections are used at once (save the
-file first). A length typed in any cell is used (also in red, yellow or grey cells; `23,5` works); a number in the
-row below the mother adds a division, deleting it removes it; a comment in the mother row saying `sin división`,
-`lost` or `perdida` marks the mother as lost from there (delete it if you fixed the tracking by hand), other
-comments are just notes. Do not insert or delete rows or columns. See the README for details.
+| what you see | what is happening | what to do |
+|---|---|---|
+| "Running…" or "Reading the Excel files…" for minutes, the bar does not move | the Excel files are in **OneDrive** (or a network drive) and are being downloaded one by one | right-click the data folder › **Always keep on this device** and wait for the green ticks; or copy the data to a local folder (e.g. Documents) and choose that one in 1 · Experiments |
+| the bar moves, slowly | the resampling (bootstrap) of 3 · and 6 · takes time with many mothers | wait (the bar shows how many are done), or use fewer resamples in "More settings" |
+| you want to cancel a run | | press **Stop** (top right of the page). If that does not work, close the black window and open the interface again |
+| the page turns grey or says "Connecting…" | the program in the black window stopped (the window was closed, or the computer went to sleep) | open the interface again with start_windows.bat / start_mac.command; your experiments and settings are kept |
+| the browser says "This site can't be reached" | the interface is still starting, or it stopped | wait 20 s and reload the page; look at the black window for messages |
+| "Choose…" does nothing | the window to choose the folder opened behind the browser | look for it in the taskbar (Windows) or the Dock (Mac); or paste the path in the box |
+| a change in an Excel file is not seen | the file was not saved, or the page used the copy it had read before | save the file in Excel, then press **🔄 Read the files again** in 1 · Experiments |
 
-**Problems.** If the interface does not react, look at the black window that opened with it (errors appear there).
-To stop the interface, close that window.
+### If something fails
+
+Every error is shown in red with **What to do** under it. The most common ones:
+
+- **A file is locked / permission denied**: close the Excel files and any open figure of the results; if the
+  results folder is in OneDrive, choose one outside OneDrive.
+- **An Excel file is damaged / is not a real .xlsx**: open it in Excel and save it again as *Excel Workbook
+  (.xlsx)* with the same name; a file that is still downloading from OneDrive also looks damaged.
+- **A folder was not found**: it was moved or renamed; fix the line in 1 · Experiments.
+- **The data or settings do not fit**: the message says which file, condition or setting (e.g. a window outside
+  the time of the data, too few mothers in a window, the same condition in two roles).
+- **The black window closes as soon as it opens**: double-click the installer again (install_windows.bat /
+  install_mac.command); at the end it checks that everything is installed.
+
+**Log file.** Everything the interface does and every error is written to
+`{LOG_FILE}`. If you need help, send that file and a screenshot.
+
+### Editing the Excel files by hand
+
+Every run reads the files again, so corrections are used at once (save the file first). A length typed in any cell
+is used (also in red, yellow or grey cells; `23,5` works); a number in the row below the mother adds a division,
+deleting it removes it; a comment in the mother row saying `sin división`, `lost` or `perdida` marks the mother as
+lost from there (delete it if you fixed the tracking by hand), other comments are just notes. Extra rows (a title,
+an empty row) are ignored, but do not insert a row between a mother and its daughter row. See the README.
+
+### Conventions
+
+Time 0 is the flow start if given, otherwise the first image of the folder. A mother is lost when its top cell
+changes without a division or the channel empties; lost mothers are left out where the whole trajectory is needed.
+Intervals (95 %) are bootstraps over **areas**: with one experiment per condition they do not include the variation
+between days. To stop the interface, close the black window.
 """)
 
 
 # ============================================================================================== dispatch
 try:
-    {PAGES[0]: page_experiments, ANALYSES['divisions']['page']: page_divisions, ANALYSES['lengths']['page']: page_lengths,
-     ANALYSES['growth']['page']: page_growth, ANALYSES['quantiles']['page']: page_quantiles}.get(page, page_help)()
+    {PAGES[0]: page_experiments, ANALYSES['curves']['page']: page_curves, ANALYSES['divisions']['page']: page_divisions,
+     ANALYSES['lengths']['page']: page_lengths, ANALYSES['growth']['page']: page_growth,
+     ANALYSES['quantiles']['page']: page_quantiles}.get(page, page_help)()
+except Exception as e:  # noqa: BLE001
+    if type(e).__name__ in ('StopException', 'RerunException', 'RerunData'):
+        raise                                                            # st.stop() / st.rerun(): not errors
+    show_error(e, f'page {page}')
 finally:
     st.session_state.last_page = page
