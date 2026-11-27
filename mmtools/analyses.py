@@ -596,6 +596,10 @@ class GrowthCurves:
         """one row per mother and time bin (what is drawn), with readable columns and units"""
         return gr.trajectories_table(self.T, self.unit, self.width)
 
+    def wide(self, var):
+        """one of v, lam, L with one row per time bin and one column per mother"""
+        return gr.wide_table(self.T, var, self.width, self.t_end, self.conditions)
+
     def intervals(self):
         """one row per mother and pair of consecutive images (no bins), with readable columns and units"""
         return gr.intervals_table(self.IV, self.unit) if self.IV is not None else None
@@ -609,7 +613,8 @@ class GrowthCurves:
 
     def tables(self):
         return {'median_curves': self.M, 'mothers_binned': self.T.drop(columns='mother'),
-                'mother_trajectories': self.trajectories()}
+                'mother_trajectories': self.trajectories(),
+                **{f'{gr.WIDE[v]}_by_mother': self.wide(v) for v in ('v', 'lam', 'L')}}
 
 
 def growth_curves(ds, width=10, cover=0.5, dt_range=(3, 25), um_per_px=None, min_mothers=5):

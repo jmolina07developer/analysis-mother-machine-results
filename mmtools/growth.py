@@ -276,6 +276,32 @@ def trajectories_table(T, unit='px', width=10):
               .reset_index(drop=True)
 
 
+WIDE = {'v': 'velocity', 'lam': 'rate', 'L': 'length'}
+
+
+def mother_label(d):
+    """column name of each mother in the wide tables: condition · experiment · area · channel"""
+    return (d.condition.astype(str) + ' · ' + d.experiment.astype(str) + ' · area ' + d.area.astype(str)
+            + ' · channel ' + d.channel.astype(str))
+
+
+def wide_table(T, var, width=10, t_end=None, conditions=None):
+    """
+    One variable of the binned trajectories (v, lam or L) as a table with one row per time bin (index time_min =
+    centre of the bin, every bin from 0 to t_end) and one column per mother (ordered by condition, experiment,
+    area, channel); empty where the mother has no value in that bin.
+    """
+    d = T.assign(_m=mother_label(T))
+    order = list(conditions) if conditions is not None else list(dict.fromkeys(d.condition))
+    d['_c'] = d.condition.map({c: i for i, c in enumerate(order)}).fillna(len(order))
+    cols = d.sort_values(['_c', 'experiment', 'area', 'channel'], kind='stable')._m.drop_duplicates().tolist()
+    W = d.pivot_table(index='t', columns='_m', values=var, aggfunc='first').reindex(columns=cols)
+    if t_end is not None:
+        W = W.reindex(np.arange(0, t_end - 1e-9, width) + width / 2)     # the same bins as binned_trajectories
+    W.index.name = 'time_min'; W.columns.name = None
+    return W
+
+
 def intervals_table(IV, unit='px'):
     """
     Every pair of consecutive images of every mother (output of growth_intervals), without binning: velocity, rate

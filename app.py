@@ -641,36 +641,58 @@ def curves_downloads(res, folder, run):
                f"cover ≥ {s['cover']:.0%} of it, intervals between images of {lo:g}–{hi:g} min, lengths in {u}"
                + (f", up to {s['t_end']:g} min" if s.get('t_end') else '') + '. To get them with other settings, change '
                'them above and press **▶ Run** again.')
-    kinds = {'bin': f'mother and time bin ({s["width"]:g} min), as drawn',
-             'interval': 'mother and pair of consecutive images (no bins, noisier)'}
-    kind = st.radio('One row per', list(kinds), format_func=kinds.get, horizontal=True, key='curves_dl_kind')
     cache = run.setdefault('csv', {})
-    if kind not in cache:                    # computed once per run and kind
-        t = G.trajectories() if kind == 'bin' else G.intervals()
-        if t is None or t.empty:
-            st.warning('There are no trajectories to download in this run.'); return
-        cache[kind] = (t.to_csv(index=False).encode('utf-8-sig'), len(t), t.mother_id.nunique())
-    data, n_rows, n_mothers = cache[kind]
-    name = f'{folder.name}_trajectories_' + (f'bins_{s["width"]:g}min' if kind == 'bin' else 'intervals') + '.csv'
-    st.download_button(f'⬇ Download the trajectories ({n_mothers} mothers, {n_rows} rows)', data=data, file_name=name,
-                       mime='text/csv', type='primary', key=f'curves_dl_{kind}')
-    with st.expander('What each column means'):
+    if 'wide' not in cache:                  # computed once per run
+        cache['wide'] = {v: G.wide(v) for v in ('v', 'lam', 'L')}
+    W = cache['wide']
+    if W['v'].shape[1] == 0:
+        st.warning('There are no trajectories to download in this run.'); return
+    names = {'v': (f'elongation velocity ({u}/min)', 'velocity'), 'lam': ('elongation rate (1/min)', 'rate'),
+             'L': (f'length ({u})', 'length')}
+    st.write(f'Three files, one per quantity: a column `time_min` (centre of each {s["width"]:g}-min bin) and one '
+             f'column per mother ({W["v"].shape[1]} mothers, {W["v"].shape[0]} times). Empty cells: the mother was not '
+             'seen long enough in that bin.')
+    files = {v: (f'{folder.name}_{names[v][1]}_by_mother.csv', W[v].to_csv().encode('utf-8-sig')) for v in W}
+    c = st.columns(4)
+    for k, v in enumerate(('v', 'lam', 'L')):
+        c[k].download_button(f'⬇ {names[v][0].split(" (")[0].capitalize()}', data=files[v][1], file_name=files[v][0],
+                             mime='text/csv', key=f'curves_dl_{v}', width='stretch', help=names[v][0])
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.values():
+            z.writestr(name, data)
+    c[3].download_button('⬇ The three (zip)', data=buf.getvalue(), file_name=f'{folder.name}_trajectories.zip',
+                         type='primary', key='curves_dl_zip', width='stretch')
+    with st.expander('What is in each file'):
         st.markdown(f"""
-| column | meaning |
-|---|---|
-| `condition`, `experiment`, `area`, `channel` | where the mother is (as in 1 · Experiments and the Excel files) |
-| `mother_id` | one name per mother: experiment · area · channel |
-| `bin_start_min`, `bin_centre_min`, `bin_end_min` | the time bin, in min since time 0 (one row per mother and bin) |
-| `t_start_min`, `t_mid_min`, `t_end_min`, `dt_min` | the two images of the interval (one row per mother and interval) |
-| `elongation_velocity_{u}_per_min` | $v = \\Delta L/\\Delta t$: new length per minute |
-| `elongation_rate_per_min` | $\\lambda = \\Delta \\ln L/\\Delta t$ (1/min) |
-| `length_{u}` | length of the mother (time-weighted logarithmic mean over the bin or the interval), so $v = \\lambda L$ |
-| `divisions_per_hour` / `divided_in_interval` | divisions of the mother in the bin per hour / 1 if it divided in the interval |
+- **velocity**: $v = \\Delta L/\\Delta t$ ({u}/min), new length per minute; a division adds the length of the released
+  daughter, so the velocity does not drop at divisions.
+- **rate**: $\\lambda = \\Delta \\ln L/\\Delta t$ (1/min).
+- **length**: length of the mother ({u}), time-weighted logarithmic mean over the bin ($v = \\lambda L$ holds exactly in each
+  pair of images, and only approximately for the bin averages).
 
-In a bin, $v$ and $\\lambda$ are time-weighted over the pairs of images of the mother in that bin; a division adds the
-length of the released daughter, so the velocity does not drop at divisions. Bins where a mother is not seen long enough
-are left out (no row). The same table (by bins) is saved in the results folder as `mother_trajectories.csv`.
+Each value is time-weighted over the pairs of images of that mother in that bin. Rows: `time_min`, the centre of the bin
+in min since time 0. Columns: one per mother, named `condition · experiment · area · channel`, ordered by condition.
+The same three tables are saved in the results folder (`velocity_by_mother.csv`, `rate_by_mother.csv`,
+`length_by_mother.csv`).
 """)
+    with st.expander('Other format: one long table'):
+        kinds = {'bin': f'mother and time bin ({s["width"]:g} min)',
+                 'interval': 'mother and pair of consecutive images (no bins, noisier)'}
+        kind = st.radio('One row per', list(kinds), format_func=kinds.get, horizontal=True, key='curves_dl_kind')
+        if kind not in cache:
+            t = G.trajectories() if kind == 'bin' else G.intervals()
+            cache[kind] = None if t is None or t.empty else (t.to_csv(index=False).encode('utf-8-sig'), len(t))
+        if cache[kind] is None:
+            st.caption('Not available for this run.')
+        else:
+            data, n_rows = cache[kind]
+            name = f'{folder.name}_trajectories_' + ('long_bins' if kind == 'bin' else 'intervals') + '.csv'
+            st.download_button(f'⬇ Download the long table ({n_rows} rows)', data=data, file_name=name, mime='text/csv',
+                               key=f'curves_dl_long_{kind}')
+            st.caption(f'Columns: condition, experiment, area, channel, mother_id, the time of the bin or of the two images, '
+                       f'`elongation_velocity_{u}_per_min`, `elongation_rate_per_min`, `length_{u}` and divisions. In the '
+                       'results folder as `mother_trajectories.csv` (by bins).')
 
 
 def page_curves():
