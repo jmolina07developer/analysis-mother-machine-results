@@ -5,7 +5,7 @@ Start it with the launcher (start_mac.command / start_windows.bat) or, from this
     streamlit run app.py
 
 It does exactly what the notebooks do (it calls the same functions of mmtools) and writes the same files:
-    <results folder>/<analysis>/<run name>/   figures (PNG), tables (CSV), settings.json, messages.txt
+    <results folder>/<analysis>/<run name>/   figures (PNG and SVG), tables (CSV), settings.json, messages.txt
 """
 import io
 import json
@@ -232,6 +232,14 @@ def entries_of(df):
 def safe_name(s):
     s = re.sub(r'[^\w\-+.]+', '_', str(s).strip()).strip('_')
     return s or datetime.now().strftime('run_%Y%m%d_%H%M')
+
+
+def zip_files(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        for p in files:
+            z.write(p, Path(p).name)
+    return buf.getvalue()
 
 
 def zip_folder(folder):
@@ -564,7 +572,8 @@ def run_box(key, title, runner, kwargs, settings):
     st.session_state.runs[key] = dict(folder=str(out), res=res)
 
 
-def show_run(key, tables):
+def show_run(key, tables, extra=None):
+    """the last run of this page: folder, zip, messages, `extra(res, folder, run)` (e.g. downloads), tables, figures"""
     run = st.session_state.runs.get(key)
     if not run:
         return
@@ -585,19 +594,83 @@ def show_run(key, tables):
         c2.caption(f'(zip not available: {e})')
     for m in res.messages:
         (st.warning if m.startswith('WARNING') else st.caption)(m)
+    if extra is not None:
+        try:
+            extra(res, folder, run)
+        except Exception as e:  # noqa: BLE001
+            show_error(e, 'preparing the downloads')
     for title, t in tables(res):
         st.markdown(f'**{title}**')
         st.dataframe(t, width='stretch')
+    svgs = sorted(folder.glob('*.svg'))
+    if svgs:
+        try:
+            st.download_button(f'⬇ Download all the figures as SVG (zip, {len(svgs)})', data=zip_files(svgs),
+                               file_name=f'{folder.parent.name}_{folder.name}_figures_svg.zip', key=f'{key}_svgzip',
+                               help='Vector figures: they can be scaled without losing quality, and their text, colours and '
+                                    'lines edited in Inkscape, Illustrator or PowerPoint')
+        except Exception as e:  # noqa: BLE001
+            st.caption(f'(SVG zip not available: {e})')
     for png in sorted(folder.glob('*.png')):
         try:
             st.image(str(png), caption=png.stem, width='stretch')
         except Exception as e:  # noqa: BLE001
             st.caption(f'{png.name} cannot be shown here ({e}); open the folder to see it.')
+        svg = png.with_suffix('.svg')
+        if svg.exists():
+            try:
+                st.download_button(f'⬇ SVG · {png.stem}', data=svg.read_bytes(), file_name=f'{folder.name}_{svg.name}',
+                                   mime='image/svg+xml', key=f'{key}_svg_{png.stem}')
+            except Exception as e:  # noqa: BLE001
+                st.caption(f'(SVG not available: {e})')
 
 
 def fmt_fractions(res, key):
     P = res.objects.get(key)
     return P.fraction_table() if P is not None else res.tables['fractions']
+
+
+def curves_downloads(res, folder, run):
+    """download the individual trajectories of the mothers of the last growth-curves run, as CSV"""
+    G = res.objects.get('curves')
+    if G is None:
+        return
+    s = res.settings; lo, hi = s.get('dt_range', [3, 25]); u = G.unit
+    st.markdown('**Individual trajectories of every mother (CSV)**')
+    st.caption(f"With the settings of this run: bins of {s['width']:g} min, a mother counts in a bin if its intervals "
+               f"cover ≥ {s['cover']:.0%} of it, intervals between images of {lo:g}–{hi:g} min, lengths in {u}"
+               + (f", up to {s['t_end']:g} min" if s.get('t_end') else '') + '. To get them with other settings, change '
+               'them above and press **▶ Run** again.')
+    kinds = {'bin': f'mother and time bin ({s["width"]:g} min), as drawn',
+             'interval': 'mother and pair of consecutive images (no bins, noisier)'}
+    kind = st.radio('One row per', list(kinds), format_func=kinds.get, horizontal=True, key='curves_dl_kind')
+    cache = run.setdefault('csv', {})
+    if kind not in cache:                    # computed once per run and kind
+        t = G.trajectories() if kind == 'bin' else G.intervals()
+        if t is None or t.empty:
+            st.warning('There are no trajectories to download in this run.'); return
+        cache[kind] = (t.to_csv(index=False).encode('utf-8-sig'), len(t), t.mother_id.nunique())
+    data, n_rows, n_mothers = cache[kind]
+    name = f'{folder.name}_trajectories_' + (f'bins_{s["width"]:g}min' if kind == 'bin' else 'intervals') + '.csv'
+    st.download_button(f'⬇ Download the trajectories ({n_mothers} mothers, {n_rows} rows)', data=data, file_name=name,
+                       mime='text/csv', type='primary', key=f'curves_dl_{kind}')
+    with st.expander('What each column means'):
+        st.markdown(f"""
+| column | meaning |
+|---|---|
+| `condition`, `experiment`, `area`, `channel` | where the mother is (as in 1 · Experiments and the Excel files) |
+| `mother_id` | one name per mother: experiment · area · channel |
+| `bin_start_min`, `bin_centre_min`, `bin_end_min` | the time bin, in min since time 0 (one row per mother and bin) |
+| `t_start_min`, `t_mid_min`, `t_end_min`, `dt_min` | the two images of the interval (one row per mother and interval) |
+| `elongation_velocity_{u}_per_min` | $v = \\Delta L/\\Delta t$: new length per minute |
+| `elongation_rate_per_min` | $\\lambda = \\Delta \\ln L/\\Delta t$ (1/min) |
+| `length_{u}` | length of the mother (time-weighted logarithmic mean over the bin or the interval), so $v = \\lambda L$ |
+| `divisions_per_hour` / `divided_in_interval` | divisions of the mother in the bin per hour / 1 if it divided in the interval |
+
+In a bin, $v$ and $\\lambda$ are time-weighted over the pairs of images of the mother in that bin; a division adds the
+length of the released daughter, so the velocity does not drop at divisions. Bins where a mother is not seen long enough
+are left out (no row). The same table (by bins) is saved in the results folder as `mother_trajectories.csv`.
+""")
 
 
 def page_curves():
@@ -607,7 +680,7 @@ def page_curves():
                 '$\\lambda = \\Delta \\ln L/\\Delta t$ and the **length** $L$ of every mother along time: each mother '
                 'as a thin line in the background and the **median** of each condition as a thick line (with the '
                 '25–75 % band), one panel per condition plus one with all the medians. Same as notebook '
-                '`05_growth_curves.ipynb`.')
+                '`05_growth_curves.ipynb`. After a run, the trajectory of every mother can be downloaded as a CSV.')
     entries, conds, t_max = need_data()
     t_all = max(t_max, float(inspect(json.dumps(entries), stamp_of({e['folder'] for e in entries}))[0].last_image_min.max()))
     with st.container(border=True):
@@ -650,7 +723,8 @@ def page_curves():
                      min_mothers=min_n), sets)
     show_run(key, lambda r: [('Number of mothers in each bin (rows: centre of the bin, min)',
                               r.tables['median_curves'].pivot(index='t', columns='condition', values='n')
-                              .reindex(columns=[c for c in conds if c in set(r.tables['median_curves'].condition)]))])
+                              .reindex(columns=[c for c in conds if c in set(r.tables['median_curves'].condition)]))],
+             extra=curves_downloads)
 
 
 def page_divisions():
@@ -822,7 +896,7 @@ runs the same analyses with the same code.
 2. Choose an analysis in the panel on the left, adjust the settings (each one has a ⓘ with an explanation) and
    press **▶ Run**.
 3. The figures and tables appear below and are saved in the **results folder** (panel on the left), in
-   `<analysis>/<run name>/`: figures as PNG (200 dpi, sized for slides), tables as CSV (open them with Excel), and
+   `<analysis>/<run name>/`: figures as PNG (200 dpi, sized for slides) and SVG (vector, to edit them in Inkscape or Illustrator: **⬇ SVG** under each figure), tables as CSV (open them with Excel), and
    `settings.json` with everything needed to repeat the run (**↩ Load a previous run**).
 
 The experiments and the last settings of each analysis are remembered the next time you open the interface.
@@ -831,7 +905,7 @@ The experiments and the last settings of each analysis are remembered the next t
 
 | page | what it shows |
 |---|---|
-| 2 · Growth curves | velocity, rate and length of every mother along time, and the median of each condition |
+| 2 · Growth curves | velocity, rate and length of every mother along time, and the median of each condition; after a run, **⬇ Download the trajectories** gives a CSV with the trajectory of every mother |
 | 3 · Division phenotypes | which division patterns there are, and how often each condition shows each one |
 | 4 · Length phenotypes | the same with the length (filaments, arrested cells) |
 | 5 · Rate × length and Bliss | does a drug change the velocity through the rate or through the length; is the combination what Bliss predicts |

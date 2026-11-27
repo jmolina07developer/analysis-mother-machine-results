@@ -256,6 +256,41 @@ def binned_trajectories(IV, t_end, width=10, cover=0.5):
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=KEYS + ['v', 'lam', 'L', 'div_per_h', 't'])
 
 
+def _mother_id(d):
+    """readable identifier of each mother: experiment, area and channel"""
+    return (d.experiment.astype(str) + ' · area ' + d.area.astype(str) + ' · channel ' + d.channel.astype(str))
+
+
+def trajectories_table(T, unit='px', width=10):
+    """
+    The binned trajectory of every mother (output of binned_trajectories) as a table to share or open in Excel:
+    one row per mother and time bin, with the units in the column names.
+    """
+    out = pd.DataFrame({
+        'condition': T.condition.astype(str), 'experiment': T.experiment.astype(str), 'area': T.area,
+        'channel': T.channel, 'mother_id': _mother_id(T),
+        'bin_start_min': T.t - width / 2, 'bin_centre_min': T.t, 'bin_end_min': T.t + width / 2,
+        f'elongation_velocity_{unit}_per_min': T.v, 'elongation_rate_per_min': T.lam, f'length_{unit}': T.L,
+        'divisions_per_hour': T.div_per_h})
+    return out.sort_values(['condition', 'experiment', 'area', 'channel', 'bin_centre_min'], kind='stable') \
+              .reset_index(drop=True)
+
+
+def intervals_table(IV, unit='px'):
+    """
+    Every pair of consecutive images of every mother (output of growth_intervals), without binning: velocity, rate
+    and (logarithmic mean) length in each interval, so that velocity = rate × length.
+    """
+    out = pd.DataFrame({
+        'condition': IV.condition.astype(str), 'experiment': IV.experiment.astype(str), 'area': IV.area,
+        'channel': IV.channel, 'mother_id': _mother_id(IV),
+        't_start_min': IV.t_mid - IV.dt / 2, 't_mid_min': IV.t_mid, 't_end_min': IV.t_mid + IV.dt / 2,
+        'dt_min': IV.dt, f'elongation_velocity_{unit}_per_min': IV.dX / IV.dt, 'elongation_rate_per_min': IV.lr / IV.dt,
+        f'length_{unit}': IV.Lt, 'divided_in_interval': IV['div'].astype(int)})
+    return out.sort_values(['condition', 'experiment', 'area', 'channel', 't_mid_min'], kind='stable') \
+              .reset_index(drop=True)
+
+
 def median_curves(T, conditions, min_mothers=5):
     """median and quartiles of v, λ, L per condition and bin (bins with fewer than min_mothers mothers are left out)"""
     g = T.groupby(['condition', 't'])

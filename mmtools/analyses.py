@@ -309,11 +309,17 @@ class AnalysisResult:
     messages: list = field(default_factory=list)
     objects: dict = field(default_factory=dict)     # Dataset, Phenotypes... for further work
 
-    def save(self, folder, dpi=200, close=False):
-        """figures as numbered PNG, tables as CSV, settings.json (reloadable with config.load_config), messages.txt"""
+    def save(self, folder, dpi=200, close=False, svg=True):
+        """
+        figures as numbered PNG (and SVG if svg=True: vector, with the text kept as text so it can be edited in
+        Inkscape / Illustrator), tables as CSV, settings.json (reloadable with config.load_config), messages.txt
+        """
         folder = Path(folder); folder.mkdir(parents=True, exist_ok=True)
         for i, (name, fig) in enumerate(self.figures.items(), 1):
             fig.savefig(folder / f'{i:02d}_{name}.png', dpi=dpi, bbox_inches='tight')
+            if svg:
+                with plt.rc_context({'svg.fonttype': 'none'}):
+                    fig.savefig(folder / f'{i:02d}_{name}.svg', bbox_inches='tight')
             if close: plt.close(fig)
         for name, t in self.tables.items():
             t.to_csv(folder / f'{name}.csv', index=not isinstance(t.index, pd.RangeIndex))
@@ -580,10 +586,19 @@ class GrowthCurves:
     width: float
     t_end: float
     settings: dict
+    IV: pd.DataFrame = None       # every pair of consecutive images of every mother (growth.growth_intervals)
 
     @property
     def labels(self):
         return gr.labels(self.unit)
+
+    def trajectories(self):
+        """one row per mother and time bin (what is drawn), with readable columns and units"""
+        return gr.trajectories_table(self.T, self.unit, self.width)
+
+    def intervals(self):
+        """one row per mother and pair of consecutive images (no bins), with readable columns and units"""
+        return gr.intervals_table(self.IV, self.unit) if self.IV is not None else None
 
     def fig(self, var, max_lines=None, log=False, iqr=True, seed=0):
         return mp.growth_curves(self.T, self.M, var, self.conditions, self.colors, self.labels[var], self.t_end,
@@ -593,7 +608,8 @@ class GrowthCurves:
         return {f'curves_{v}': self.fig(v, max_lines, log=(v == 'L' and log_length), iqr=iqr) for v in variables}
 
     def tables(self):
-        return {'median_curves': self.M, 'mothers_binned': self.T.drop(columns='mother')}
+        return {'median_curves': self.M, 'mothers_binned': self.T.drop(columns='mother'),
+                'mother_trajectories': self.trajectories()}
 
 
 def growth_curves(ds, width=10, cover=0.5, dt_range=(3, 25), um_per_px=None, min_mothers=5):
@@ -612,7 +628,8 @@ def growth_curves(ds, width=10, cover=0.5, dt_range=(3, 25), um_per_px=None, min
     M = gr.median_curves(T, ds.conditions, min_mothers)
     unit = 'µm' if um_per_px else 'px'
     return GrowthCurves(T, M, ds.conditions, ds.colors, unit, width, ds.t_end,
-                        dict(width=width, cover=cover, dt_range=list(dt_range), um_per_px=um_per_px, min_mothers=min_mothers))
+                        dict(width=width, cover=cover, dt_range=list(dt_range), um_per_px=um_per_px, min_mothers=min_mothers),
+                        IV)
 
 
 def run_growth_curves(experiments, t_end=None, width=10, cover=0.5, dt_range=(3, 25), um_per_px=None,

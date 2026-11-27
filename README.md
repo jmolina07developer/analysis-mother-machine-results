@@ -35,7 +35,7 @@ Every notebook works the same way:
 1. Open the notebook and fill in the cell **Your data**: one line per folder of Excel files, with the areas
    you want and the condition they belong to (and, if you know it, the time the flow started).
 2. **Run › Run All Cells**.
-3. The figures (PNG, 200 dpi, sized for slides) and tables (CSV) are saved in `results/<notebook>/<RUN_NAME>/`.
+3. The figures (PNG, 200 dpi, sized for slides, and SVG to edit them) and tables (CSV) are saved in `results/<notebook>/<RUN_NAME>/`.
 
 ```python
 EXPERIMENTS = [
@@ -80,7 +80,7 @@ res = mm.run_length_phenotypes(EXPERIMENTS, step=10, t_end=170, past_exit='exclu
 res.figures      # {name: matplotlib Figure}, in order
 res.tables       # {name: pandas DataFrame}
 res.messages     # warnings for the user
-res.save('results/02_length_phenotypes/my_run')   # PNG + CSV + settings.json
+res.save('results/02_length_phenotypes/my_run')   # PNG + SVG + CSV + settings.json
 
 mm.ANALYSES                                       # {'01_division_phenotypes': run_division_phenotypes, ...}
 mm.entries_table(EXPERIMENTS)                     # the experiments as a table (e.g. for an editable grid)
